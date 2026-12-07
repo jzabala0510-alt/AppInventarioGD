@@ -1,6 +1,7 @@
 import zlib from 'node:zlib';
 import { getPool, sql } from '../db/pool.js';
 import { log } from '../utils/logger.js';
+import { stockEntero } from '../utils/format.js';
 
 // Ajuste de reloj del lote offline, usado por procesarBatch() mas abajo: el
 // original ataba esta correccion a "fecha" -- la hora que el propio
@@ -97,7 +98,7 @@ async function buscarArticuloPorCodigo({ codigo, codAlmacen, codArticulo = -1, c
     kit: r.ESKIT === 'T',
     codMarca: r.MARCA,
     seccion: r.SECCION,
-    stockRepo: r.STOCK ?? 0,
+    stockRepo: stockEntero(r.STOCK),
   }));
 }
 

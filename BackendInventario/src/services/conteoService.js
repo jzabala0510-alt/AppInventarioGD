@@ -1,5 +1,5 @@
 import { getPool, sql } from '../db/pool.js';
-import { toIsoDate, toBit, sanitizeLike } from '../utils/format.js';
+import { toIsoDate, toBit, sanitizeLike, stockEntero } from '../utils/format.js';
 
 export async function getIdentificador(ip) {
   // La columna real es varchar(16) (IPv4 clasico). Node/Express a veces reporta
@@ -153,7 +153,7 @@ function mapArticuloConProgreso(r) {
     codBarras: r.CODBARRAS,
     codBarras2: r.CODBARRAS2,
     codBarras3: r.CODBARRAS3,
-    stock: r.STOCK,
+    stock: stockEntero(r.STOCK),
     contado: !!r.CONTADO,
     unidadesContadas: r.TOTAL_CONTADO,
   };
@@ -605,7 +605,7 @@ function mapArticuloJson(r) {
     codBarras: r.CODBARRAS,
     codBarras2: r.CODBARRAS2,
     codBarras3: r.CODBARRAS3,
-    stock: r.STOCK,
+    stock: stockEntero(r.STOCK),
   };
 }
 
