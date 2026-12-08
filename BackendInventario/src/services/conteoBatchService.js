@@ -2,6 +2,7 @@ import zlib from 'node:zlib';
 import { getPool, sql } from '../db/pool.js';
 import { log } from '../utils/logger.js';
 import { stockEntero } from '../utils/format.js';
+import { crearEjecutorUnico } from '../utils/unicoPorClave.js';
 
 // Ajuste de reloj del lote offline, usado por procesarBatch() mas abajo: el
 // original ataba esta correccion a "fecha" -- la hora que el propio
@@ -194,11 +195,22 @@ export async function agregarArticulo(conteoJson) {
 // queda colgada y el celular recibiria este error en cada reintento: por eso
 // liberarEnviosColgados() se ejecuta al arrancar. Aun si dos procesaran a la
 // vez, el UPDATE final (WHERE PROCESADO=0) deja pasar solo a uno.
+//
+// Si el celular reintenta el MISMO envio mientras el primer intento de este
+// mismo proceso sigue guardando (conteos grandes: el celular se cansa de
+// esperar y reintenta), el reintento no recibe el error "otro hilo": espera y
+// devuelve el resultado del primero. La marca de la BD sigue protegiendo el
+// caso de dos procesos distintos.
 
-// IDs que este proceso esta procesando ahora: la liberacion al arrancar no los toca.
-const enviosEnProceso = new Set();
+// Envios que este proceso esta procesando ahora (por ID): sirve para esperar al
+// primer intento si llega un reintento, y la liberacion al arrancar no los toca.
+const enviosEnProceso = crearEjecutorUnico();
 
-async function procesarBatch({ idEnvio, fecha, codUsuario, codConteo, unidadesEsperadas, lineas }) {
+function procesarBatch(datos) {
+  return enviosEnProceso.ejecutar(String(datos.idEnvio).toUpperCase(), () => procesarBatchUnico(datos));
+}
+
+async function procesarBatchUnico({ idEnvio, fecha, codUsuario, codConteo, unidadesEsperadas, lineas }) {
   const acumulado = lineas.reduce((sum, l) => sum + Number(l.unidades), 0);
   if (Math.abs(acumulado - Number(unidadesEsperadas)) > 0.1) {
     return {
@@ -231,13 +243,51 @@ async function procesarBatch({ idEnvio, fecha, codUsuario, codConteo, unidadesEs
     .input('idEnvio', sql.UniqueIdentifier, idEnvio)
     .query('UPDATE rip.CONTEO_ENVIOS SET PREPROCESADO=1 WHERE ID=@idEnvio AND ISNULL(PREPROCESADO,0)=0 AND ISNULL(PROCESADO,0)=0');
   if (marca.rowsAffected[0] === 0) return ocupado;
-  enviosEnProceso.add(String(idEnvio).toUpperCase());
 
-  try {
-    return await insertarLote(pool, { idEnvio, fecha, codUsuario, codConteo, acumulado, lineas });
-  } finally {
-    enviosEnProceso.delete(String(idEnvio).toUpperCase());
-  }
+  return insertarLote(pool, { idEnvio, fecha, codUsuario, codConteo, acumulado, lineas });
+}
+
+// El lote se guarda en bloques de varias filas por INSERT en vez de una fila por
+// viaje a SQL Server: un conteo de 3600 lineas eran 3600 viajes, mas de lo que el
+// celular espera -- reintentaba y chocaba con el primer intento. Con 25 filas por
+// INSERT son 146 viajes.
+// El tamano NO es "cuanto mas grande, mejor": SQL Server admite 2100 parametros
+// por consulta (cada fila usa 11 propios mas el idEnvio compartido), pero el costo
+// de cada INSERT crece mas rapido que su numero de filas. Medido con el driver
+// real (3640 lineas, SQL Server local, todo revertido): bloques de 150 = 4,0 s, de
+// 50 = 1,6 s, de 25 = 1,0 s, de 10 = 0,8 s; fila por fila = 1,6 s. 25 deja pocos
+// viajes (lo que pesa si el SQL esta en otra maquina o red) sin encarecer cada
+// INSERT. Es SQL estandar, sirve en cualquier version (no depende de OPENJSON).
+export const FILAS_POR_INSERT = 25;
+
+export function dividirEnBloques(items, tamano) {
+  const bloques = [];
+  for (let i = 0; i < items.length; i += tamano) bloques.push(items.slice(i, i + tamano));
+  return bloques;
+}
+
+// Agrega al request los parametros de cada fila del bloque (@campo0, @campo1...)
+// y devuelve el INSERT multi-fila. Mismas columnas, tipos y conversion de hora
+// que cuando se insertaba fila por fila.
+export function armarInsertLote(request, bloque, segundos) {
+  const filas = bloque.map((linea, k) => {
+    const horaAjustada = horaConteoParaSql(linea.horaConteo, segundos);
+    request
+      .input(`fecha${k}`, sql.Date, linea.fecha)
+      .input(`codAlmacen${k}`, sql.NVarChar(3), linea.codAlmacen)
+      .input(`codArticulo${k}`, sql.Int, linea.codArticulo)
+      .input(`color${k}`, sql.NVarChar(10), linea.color)
+      .input(`talla${k}`, sql.NVarChar(10), linea.talla)
+      .input(`unidades${k}`, sql.Float, linea.unidades)
+      .input(`horaConteo${k}`, sql.VarChar(23), horaAjustada)
+      .input(`zona${k}`, sql.NVarChar(50), String(linea.zona || '').substring(0, 50))
+      .input(`codUsuario${k}`, sql.Int, linea.codUsuario)
+      .input(`sector${k}`, sql.Int, linea.sector)
+      .input(`codConcepto${k}`, sql.Int, linea.codConcepto);
+    return `(@fecha${k}, @codAlmacen${k}, @codArticulo${k}, @color${k}, @talla${k}, @unidades${k}, CONVERT(DATETIME, @horaConteo${k}, 126), @zona${k}, @codUsuario${k}, @sector${k}, @unidades${k}, @idEnvio, @codConcepto${k})`;
+  });
+  return `INSERT INTO rip.CONTEOLIN(FECHA, CODALMACEN, CODARTICULO, COLOR, TALLA, UNIDADES, HORACONTEO, ZONA, CODUSUARIO, SECTOR, UNIDADESREALES, IDENVIO, CODCONCEPTO)
+VALUES ${filas.join(',\n       ')}`;
 }
 
 async function insertarLote(pool, { idEnvio, fecha, codUsuario, codConteo, acumulado, lineas }) {
@@ -250,25 +300,9 @@ async function insertarLote(pool, { idEnvio, fecha, codUsuario, codConteo, acumu
   try {
     await transaction.begin();
     iniciada = true;
-    for (const linea of lineas) {
-      const horaAjustada = horaConteoParaSql(linea.horaConteo, segundos);
-      await new sql.Request(transaction)
-        .input('fecha', sql.Date, linea.fecha)
-        .input('codAlmacen', sql.NVarChar(3), linea.codAlmacen)
-        .input('codArticulo', sql.Int, linea.codArticulo)
-        .input('color', sql.NVarChar(10), linea.color)
-        .input('talla', sql.NVarChar(10), linea.talla)
-        .input('unidades', sql.Float, linea.unidades)
-        .input('horaConteo', sql.VarChar(23), horaAjustada)
-        .input('zona', sql.NVarChar(50), String(linea.zona || '').substring(0, 50))
-        .input('codUsuario', sql.Int, linea.codUsuario)
-        .input('sector', sql.Int, linea.sector)
-        .input('idEnvio', sql.UniqueIdentifier, idEnvio)
-        .input('codConcepto', sql.Int, linea.codConcepto)
-        .query(`
-          INSERT INTO rip.CONTEOLIN(FECHA, CODALMACEN, CODARTICULO, COLOR, TALLA, UNIDADES, HORACONTEO, ZONA, CODUSUARIO, SECTOR, UNIDADESREALES, IDENVIO, CODCONCEPTO)
-          VALUES (@fecha, @codAlmacen, @codArticulo, @color, @talla, @unidades, CONVERT(DATETIME, @horaConteo, 126), @zona, @codUsuario, @sector, @unidades, @idEnvio, @codConcepto)
-        `);
+    for (const bloque of dividirEnBloques(lineas, FILAS_POR_INSERT)) {
+      const request = new sql.Request(transaction).input('idEnvio', sql.UniqueIdentifier, idEnvio);
+      await request.query(armarInsertLote(request, bloque, segundos));
     }
 
     const updateResult = await new sql.Request(transaction)
@@ -325,7 +359,7 @@ export async function liberarEnviosColgados() {
   `);
   let liberados = 0;
   for (const { ID } of candidatos.recordset) {
-    if (enviosEnProceso.has(String(ID).toUpperCase())) continue;
+    if (enviosEnProceso.estaEnCurso(String(ID).toUpperCase())) continue;
     for (let intento = 1; ; intento++) {
       try {
         const r = await pool.request()
